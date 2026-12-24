@@ -1,0 +1,536 @@
+/**
+ * ============================================================================
+ * 3SVK Ecosystem Platform - Week 1: B2B Lead Enrichment & Verification Funnel
+ * Task ID: TSK-DCF9295F | File: workflow.gs
+ * 
+ * Architecture:
+ *  1. Data Hygiene & Normalization (trim, casing, email validation, root domain)
+ *  2. Deduplication & Routing (Leads_Master check -> Clean_Leads / Review_Needed)
+ *  3. Revenue-Fit Scoring (deterministic 0-100 score + non-sales tier tagging)
+ *  4. Resilience & Quota Guards (LockService, PropertiesService, retry/backoff, Run_Logs)
+ *  5. Verification Funnel Mapping (decoupled PII-free schema for certificates.json)
+ * ============================================================================
+ */
+
+const CONFIG = Object.freeze({
+  SHEETS: {
+    RAW: 'Raw_Sample_Leads',
+    MASTER: 'Leads_Master',
+    CLEAN: 'Clean_Leads',
+    REVIEW: 'Review_Needed',
+    LOGS: 'Run_Logs',
+  },
+  FREE_EMAIL_DOMAINS: new Set([
+    'gmail.com', 'yahoo.com', 'yahoo.co.in', 'outlook.com', 'hotmail.com',
+    'live.com', 'icloud.com', 'protonmail.com', 'proton.me', 'zoho.com',
+    'rediffmail.com', 'aol.com', 'mail.com'
+  ]),
+  MAX_DAILY_RUNS: 20,          // Soft guard below Apps Script trigger/fetch quotas
+  MAX_EXTERNAL_LOOKUPS: 50,    // Cap per-run UrlFetchApp calls
+  LOCK_TIMEOUT_MS: 30000,      // 30s lock wait
+  MAX_RETRIES: 3,              // Exponential backoff retries
+  BASE_BACKOFF_MS: 1000,       // 1s -> 2s -> 4s
+});
+
+const PROP_KEYS = Object.freeze({
+  ENRICHMENT_API_URL: 'ENRICHMENT_API_URL',
+  ENRICHMENT_API_KEY: 'ENRICHMENT_API_KEY',
+  WEBHOOK_URL: 'PARTNER_WEBHOOK_URL',
+  DAILY_RUN_DATE: 'QUOTA_RUN_DATE',
+  DAILY_RUN_COUNT: 'QUOTA_RUN_COUNT',
+});
+
+// ============================================================================
+// ENTRY POINT: Sample Runner
+// ============================================================================
+
+/**
+ * Main entry point for Week 1 testing.
+ * Creates missing tabs with headers, seeds sample synthetic rows if empty,
+ * and executes the full enrichment, deduplication, and scoring pipeline.
+ */
+function runTestPipeline() {
+  const startTime = new Date();
+  const runId = 'RUN-' + Utilities.formatDate(startTime, 'UTC', 'yyyyMMdd-HHmmss');
+  const lock = LockService.getDocumentLock();
+
+  if (!lock.tryLock(CONFIG.LOCK_TIMEOUT_MS)) {
+    logRun_(runId, 'ABORTED_LOCK', 0, 0, 0, 'Could not acquire document lock.');
+    Logger.log('[ABORTED] Concurrent execution detected.');
+    return { status: 'ABORTED_LOCK', runId };
+  }
+
+  try {
+    // 1. Quota guard check
+    if (!checkAndIncrementDailyQuota_()) {
+      logRun_(runId, 'ABORTED_QUOTA', 0, 0, 0, 'Daily run limit reached.');
+      return { status: 'ABORTED_QUOTA', runId };
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    ensureRequiredSheets_(ss);
+
+    const rawSheet = ss.getSheetByName(CONFIG.SHEETS.RAW);
+    if (rawSheet.getLastRow() <= 1) {
+      seedSyntheticSampleLeads_(rawSheet);
+    }
+
+    // 2. Load existing master keys for deduplication
+    const masterSheet = ss.getSheetByName(CONFIG.SHEETS.MASTER);
+    const existingKeys = loadExistingKeys_(masterSheet);
+
+    // 3. Process Raw_Sample_Leads
+    const rawData = rawSheet.getDataRange().getValues();
+    const headers = rawData[0].map(h => String(h).trim().toLowerCase());
+    const cleanRows = [];
+    const reviewRows = [];
+    const funnelEvents = [];
+    let externalLookupCount = 0;
+
+    for (let i = 1; i < rawData.length; i++) {
+      const record = rowToObject_(headers, rawData[i]);
+      const normalized = normalizeLead_(record);
+
+      // Validate required fields
+      const validationIssues = validateLead_(normalized);
+      if (validationIssues.length > 0) {
+        reviewRows.push(formatReviewRow_(runId, normalized, validationIssues.join('; '), 'INCOMPLETE_OR_INVALID'));
+        continue;
+      }
+
+      // Deduplication check against Leads_Master (and current batch)
+      const dupReason = checkDuplicate_(normalized, existingKeys);
+      if (dupReason) {
+        reviewRows.push(formatReviewRow_(runId, normalized, dupReason, 'DUPLICATE_CONFLICT'));
+        continue;
+      }
+
+      // Optional external enrichment (guarded by PropertiesService + quota + retry)
+      if (externalLookupCount < CONFIG.MAX_EXTERNAL_LOOKUPS && shouldEnrichExternally_()) {
+        const enrichment = fetchExternalEnrichmentSafe_(normalized.rootDomain);
+        if (enrichment) {
+          normalized.teamSize = enrichment.teamSize || normalized.teamSize;
+          normalized.industrySignal = enrichment.industry || normalized.industrySignal;
+          externalLookupCount++;
+        }
+      }
+
+      // Deterministic revenue-fit scoring (0-100)
+      const scoring = calculateFitScore_(normalized);
+      const cleanRecord = {
+        ...normalized,
+        fitScore: scoring.score,
+        tier: scoring.tier,
+        scoreBreakdown: scoring.breakdown,
+        processedAt: new Date().toISOString(),
+        runId: runId,
+      };
+
+      // Add to batch & register keys so intra-batch duplicates are also caught
+      registerKeys_(cleanRecord, existingKeys);
+      cleanRows.push(formatCleanRow_(cleanRecord));
+
+      // Decoupled, PII-free verification funnel mapping
+      funnelEvents.push(mapToVerificationFunnelEvent_(cleanRecord));
+    }
+
+    // 4. Write outputs in batch (minimize SpreadsheetApp API calls)
+    if (cleanRows.length > 0) {
+      const cleanSheet = ss.getSheetByName(CONFIG.SHEETS.CLEAN);
+      cleanSheet.getRange(cleanSheet.getLastRow() + 1, 1, cleanRows.length, cleanRows[0].length)
+        .setValues(cleanRows);
+    }
+
+    if (reviewRows.length > 0) {
+      const reviewSheet = ss.getSheetByName(CONFIG.SHEETS.REVIEW);
+      reviewSheet.getRange(reviewSheet.getLastRow() + 1, 1, reviewRows.length, reviewRows[0].length)
+        .setValues(reviewRows);
+    }
+
+    const durationMs = new Date().getTime() - startTime.getTime();
+    const note = `Processed ${rawData.length - 1} raw rows | External lookups: ${externalLookupCount} | Funnel events prepared (PII-free): ${funnelEvents.length} | Duration: ${durationMs}ms`;
+    logRun_(runId, 'SUCCESS', rawData.length - 1, cleanRows.length, reviewRows.length, note);
+
+    Logger.log(note);
+    return {
+      status: 'SUCCESS',
+      runId,
+      processed: rawData.length - 1,
+      cleanAdded: cleanRows.length,
+      reviewFlagged: reviewRows.length,
+      funnelSample: funnelEvents.slice(0, 2),
+    };
+
+  } catch (err) {
+    logRun_(runId, 'ERROR', 0, 0, 0, `${err.name}: ${err.message}`);
+    Logger.log('[ERROR] ' + err.stack);
+    throw err;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ============================================================================
+// 1. DATA HYGIENE & NORMALIZATION
+// ============================================================================
+
+function normalizeLead_(raw) {
+  const companyName = toTitleCase_(cleanWhitespace_(raw.company || raw.company_name || ''));
+  const contactName = toTitleCase_(cleanWhitespace_(raw.contact_name || raw.name || ''));
+  const rawEmail = cleanWhitespace_(raw.email || '').toLowerCase();
+  const isValidEmail = isValidEmailFormat_(rawEmail);
+
+  const emailDomain = isValidEmail ? rawEmail.split('@')[1] : '';
+  const isFreeMail = emailDomain ? CONFIG.FREE_EMAIL_DOMAINS.has(emailDomain) : false;
+
+  const websiteRoot = extractRootDomain_(raw.website || raw.domain || '');
+  // Ignore free-mail domains as the company root domain; fall back to website
+  const rootDomain = websiteRoot || (!isFreeMail ? emailDomain : '');
+
+  const orgType = cleanWhitespace_(raw.org_type || raw.organization_type || 'Unknown');
+  const teamSize = parseTeamSize_(raw.team_size || '');
+  const automationReadiness = cleanWhitespace_(raw.automation_readiness || 'Low');
+  const source = cleanWhitespace_(raw.source || 'Synthetic_Sample');
+  const industrySignal = cleanWhitespace_(raw.industry || '');
+
+  return {
+    leadId: cleanWhitespace_(raw.lead_id || generateLeadId_(companyName, rootDomain)),
+    companyName,
+    contactName,
+    email: rawEmail,
+    isValidEmail,
+    isFreeMail,
+    rootDomain,
+    companyKey: buildCompanyDomainKey_(companyName, rootDomain),
+    orgType,
+    teamSize,
+    automationReadiness,
+    industrySignal,
+    source,
+  };
+}
+
+function cleanWhitespace_(val) {
+  return String(val || '').replace(/\s+/g, ' ').trim();
+}
+
+function toTitleCase_(str) {
+  if (!str) return '';
+  return str.toLowerCase().replace(/\b([a-z])/g, m => m.toUpperCase());
+}
+
+function isValidEmailFormat_(email) {
+  if (!email) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
+}
+
+function extractRootDomain_(urlOrDomain) {
+  if (!urlOrDomain) return '';
+  let cleaned = String(urlOrDomain).trim().toLowerCase();
+  cleaned = cleaned.replace(/^https?:\/\//i, '').replace(/^www\./i, '');
+  cleaned = cleaned.split('/')[0].split('?')[0].split('#')[0];
+  // Basic domain sanity check
+  return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(cleaned) ? cleaned : '';
+}
+
+function buildCompanyDomainKey_(companyName, rootDomain) {
+  const safeComp = companyName.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const safeDom = (rootDomain || '').toLowerCase();
+  return safeDom ? `${safeDom}::${safeComp}` : '';
+}
+
+function parseTeamSize_(rawVal) {
+  const num = parseInt(String(rawVal).replace(/[^0-9]/g, ''), 10);
+  return isNaN(num) ? 0 : num;
+}
+
+function generateLeadId_(companyName, rootDomain) {
+  const seed = `${companyName}|${rootDomain}|${new Date().toDateString()}`;
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seed);
+  const hex = digest.slice(0, 4).map(b => ('0' + (b & 0xFF).toString(16)).slice(-2)).join('');
+  return 'LD-' + hex.toUpperCase();
+}
+
+function validateLead_(lead) {
+  const issues = [];
+  if (!lead.companyName) issues.push('Missing company name');
+  if (!lead.email) issues.push('Missing email');
+  else if (!lead.isValidEmail) issues.push('Invalid email format');
+  if (!lead.rootDomain && lead.isFreeMail) issues.push('Free-mail only with no company website');
+  return issues;
+}
+
+// ============================================================================
+// 2. DEDUPLICATION & ROUTING
+// ============================================================================
+
+function loadExistingKeys_(masterSheet) {
+  const keys = { emails: new Set(), companyKeys: new Set() };
+  if (!masterSheet || masterSheet.getLastRow() <= 1) return keys;
+
+  const data = masterSheet.getDataRange().getValues();
+  const headers = data[0].map(h => String(h).trim().toLowerCase());
+  const emailIdx = headers.indexOf('email');
+  const keyIdx = headers.indexOf('company_key');
+
+  for (let i = 1; i < data.length; i++) {
+    const email = emailIdx >= 0 ? String(data[i][emailIdx] || '').trim().toLowerCase() : '';
+    const compKey = keyIdx >= 0 ? String(data[i][keyIdx] || '').trim().toLowerCase() : '';
+    if (email) keys.emails.add(email);
+    if (compKey) keys.companyKeys.add(compKey);
+  }
+  return keys;
+}
+
+function checkDuplicate_(lead, existingKeys) {
+  if (lead.email && existingKeys.emails.has(lead.email)) {
+    return `Duplicate email matched in Master/Batch (${lead.email})`;
+  }
+  if (lead.companyKey && existingKeys.companyKeys.has(lead.companyKey)) {
+    return `Duplicate domain+company key matched (${lead.companyKey})`;
+  }
+  return null;
+}
+
+function registerKeys_(lead, existingKeys) {
+  if (lead.email) existingKeys.emails.add(lead.email);
+  if (lead.companyKey) existingKeys.companyKeys.add(lead.companyKey);
+}
+
+// ============================================================================
+// 3. DETERMINISTIC REVENUE-FIT SCORING (0-100, NON-SALES)
+// ============================================================================
+
+function calculateFitScore_(lead) {
+  let score = 0;
+  const parts = [];
+
+  // Factor A: Organization Type (0-40 pts)
+  const orgLower = lead.orgType.toLowerCase();
+  if (orgLower.includes('sponsor') || orgLower.includes('training')) {
+    score += 40;
+    parts.push('Org:Sponsor/Training(+40)');
+  } else if (orgLower.includes('edtech') || orgLower.includes('college') || orgLower.includes('university')) {
+    score += 35;
+    parts.push('Org:EdTech/College(+35)');
+  } else if (orgLower.includes('saas') || orgLower.includes('msme')) {
+    score += 30;
+    parts.push('Org:MSME/SaaS(+30)');
+  } else {
+    score += 10;
+    parts.push('Org:Other(+10)');
+  }
+
+  // Factor B: Team Size / Capacity Signal (0-25 pts)
+  if (lead.teamSize >= 50) {
+    score += 25;
+    parts.push('Size:50+(+25)');
+  } else if (lead.teamSize >= 15) {
+    score += 18;
+    parts.push('Size:15-49(+18)');
+  } else if (lead.teamSize >= 5) {
+    score += 10;
+    parts.push('Size:5-14(+10)');
+  } else {
+    score += 5;
+    parts.push('Size:<5(+5)');
+  }
+
+  // Factor C: Automation Readiness (0-25 pts)
+  const ready = lead.automationReadiness.toLowerCase();
+  if (ready === 'high') {
+    score += 25;
+    parts.push('Readiness:High(+25)');
+  } else if (ready === 'medium') {
+    score += 15;
+    parts.push('Readiness:Medium(+15)');
+  } else {
+    score += 5;
+    parts.push('Readiness:Low(+5)');
+  }
+
+  // Factor D: Corporate Domain Quality (0-10 pts)
+  if (lead.rootDomain && !lead.isFreeMail) {
+    score += 10;
+    parts.push('Domain:Corp(+10)');
+  } else {
+    parts.push('Domain:Free/Missing(+0)');
+  }
+
+  score = Math.min(100, Math.max(0, score));
+
+  // Non-sales Ecosystem Tier Tagging
+  let tier = 'General_Nurture';
+  if (orgLower.includes('sponsor') || orgLower.includes('training')) {
+    tier = score >= 70 ? 'Workshop_Sponsor' : 'Partner_Referral';
+  } else if (orgLower.includes('edtech') || orgLower.includes('college') || orgLower.includes('university')) {
+    tier = score >= 65 ? 'Partner_Referral' : 'General_Nurture';
+  } else if (score >= 65) {
+    tier = 'Workflow_Audit';
+  } else if (score >= 45) {
+    tier = 'Partner_Referral';
+  }
+
+  return { score, tier, breakdown: parts.join(' | ') };
+}
+
+// ============================================================================
+// 4. RESILIENCE, QUOTA GUARDS & LOGGING
+// ============================================================================
+
+function shouldEnrichExternally_() {
+  const props = PropertiesService.getScriptProperties();
+  return Boolean(props.getProperty(PROP_KEYS.ENRICHMENT_API_URL) && props.getProperty(PROP_KEYS.ENRICHMENT_API_KEY));
+}
+
+function fetchExternalEnrichmentSafe_(domain) {
+  const props = PropertiesService.getScriptProperties();
+  const baseUrl = props.getProperty(PROP_KEYS.ENRICHMENT_API_URL);
+  const apiKey = props.getProperty(PROP_KEYS.ENRICHMENT_API_KEY);
+  if (!baseUrl || !apiKey || !domain) return null;
+
+  const url = `${baseUrl}?domain=${encodeURIComponent(domain)}`;
+  const options = {
+    method: 'get',
+    headers: { Authorization: `Bearer ${apiKey}` },
+    muteHttpExceptions: true,
+  };
+
+  for (let attempt = 1; attempt <= CONFIG.MAX_RETRIES; attempt++) {
+    try {
+      const response = UrlFetchApp.fetch(url, options);
+      const code = response.getResponseCode();
+
+      if (code === 200) {
+        return JSON.parse(response.getContentText());
+      }
+      if (code === 429 || code >= 500) {
+        // Rate limit or transient server error -> exponential backoff
+        const waitMs = CONFIG.BASE_BACKOFF_MS * Math.pow(2, attempt - 1);
+        Utilities.sleep(waitMs);
+        continue;
+      }
+      // Non-retryable client error (e.g., 400, 404)
+      Logger.log(`[WARN] Enrichment lookup for ${domain} returned HTTP ${code}`);
+      return null;
+    } catch (e) {
+      if (attempt === CONFIG.MAX_RETRIES) {
+        Logger.log(`[ERROR] Enrichment failed after ${CONFIG.MAX_RETRIES} attempts for ${domain}: ${e.message}`);
+        return null;
+      }
+      Utilities.sleep(CONFIG.BASE_BACKOFF_MS * Math.pow(2, attempt - 1));
+    }
+  }
+  return null;
+}
+
+function checkAndIncrementDailyQuota_() {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd');
+  const lastDate = props.getProperty(PROP_KEYS.DAILY_RUN_DATE);
+  let count = parseInt(props.getProperty(PROP_KEYS.DAILY_RUN_COUNT) || '0', 10);
+
+  if (lastDate !== today) {
+    count = 0;
+    props.setProperty(PROP_KEYS.DAILY_RUN_DATE, today);
+  }
+  if (count >= CONFIG.MAX_DAILY_RUNS) {
+    return false;
+  }
+  props.setProperty(PROP_KEYS.DAILY_RUN_COUNT, String(count + 1));
+  return true;
+}
+
+function logRun_(runId, status, rawCount, cleanCount, reviewCount, notes) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logSheet = ss.getSheetByName(CONFIG.SHEETS.LOGS);
+  if (!logSheet) return;
+  logSheet.appendRow([new Date().toISOString(), runId, status, rawCount, cleanCount, reviewCount, notes]);
+}
+
+// ============================================================================
+// 5. VERIFICATION FUNNEL MAPPING (DECOUPLED, PII-FREE)
+// ============================================================================
+
+/**
+ * Maps an enriched partner/lead record into a strictly anonymized funnel
+ * touchpoint schema. Never touches or leaks PII into public certificates.json.
+ */
+function mapToVerificationFunnelEvent_(cleanLead) {
+  const domainHash = cleanLead.rootDomain
+    ? Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, cleanLead.rootDomain)
+        .slice(0, 6).map(b => ('0' + (b & 0xFF).toString(16)).slice(-2)).join('')
+    : 'none';
+
+  return {
+    schemaVersion: '1.0',
+    eventId: 'EVT-' + cleanLead.leadId,
+    timestampUtc: cleanLead.processedAt,
+    partnerRefToken: `org_${domainHash}`, // Opaque hash; no email/contact/name
+    ecosystemTier: cleanLead.tier,
+    orgCategory: cleanLead.orgType,
+    fitScoreBand: cleanLead.fitScore >= 75 ? 'HIGH' : (cleanLead.fitScore >= 50 ? 'MEDIUM' : 'LOW'),
+    certificateRecordLinked: false,        // Strictly decoupled from public certificates.json
+    piiIncluded: false,
+  };
+}
+
+// ============================================================================
+// SHEET SETUP & SYNTHETIC SAMPLE SEEDER
+// ============================================================================
+
+function ensureRequiredSheets_(ss) {
+  const schemas = {
+    [CONFIG.SHEETS.RAW]: ['lead_id', 'company_name', 'contact_name', 'email', 'website', 'org_type', 'team_size', 'automation_readiness', 'source'],
+    [CONFIG.SHEETS.MASTER]: ['lead_id', 'company_name', 'email', 'root_domain', 'company_key', 'tier'],
+    [CONFIG.SHEETS.CLEAN]: ['run_id', 'lead_id', 'company_name', 'contact_name', 'email', 'root_domain', 'company_key', 'org_type', 'team_size', 'automation_readiness', 'fit_score', 'tier', 'score_breakdown', 'processed_at'],
+    [CONFIG.SHEETS.REVIEW]: ['run_id', 'lead_id', 'company_name', 'email', 'root_domain', 'flag_type', 'reason', 'flagged_at'],
+    [CONFIG.SHEETS.LOGS]: ['timestamp_utc', 'run_id', 'status', 'raw_count', 'clean_added', 'review_flagged', 'notes'],
+  };
+
+  Object.entries(schemas).forEach(([name, headers]) => {
+    let sheet = ss.getSheetByName(name);
+    if (!sheet) {
+      sheet = ss.insertSheet(name);
+      sheet.appendRow(headers);
+      sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    } else if (sheet.getLastRow() === 0) {
+      sheet.appendRow(headers);
+    }
+  });
+}
+
+function rowToObject_(headers, row) {
+  const obj = {};
+  headers.forEach((h, i) => { obj[h] = row[i]; });
+  return obj;
+}
+
+function formatCleanRow_(c) {
+  return [c.runId, c.leadId, c.companyName, c.contactName, c.email, c.rootDomain, c.companyKey, c.orgType, c.teamSize, c.automationReadiness, c.fitScore, c.tier, c.scoreBreakdown, c.processedAt];
+}
+
+function formatReviewRow_(runId, n, reason, flagType) {
+  return [runId, n.leadId, n.companyName, n.email, n.rootDomain, flagType, reason, new Date().toISOString()];
+}
+
+function seedSyntheticSampleLeads_(sheet) {
+  const samples = [
+    ['', '  novastack saas  ', 'Aarav Mehta', 'aarav@novastack.example', 'https://www.novastack.example/about', 'MSME/SaaS', 45, 'High', 'Synthetic'],
+    ['', 'BrightPath EdTech', 'Neha Kulkarni', 'neha.k@brightpath.example', 'brightpath.example', 'EdTech', 60, 'High', 'Synthetic'],
+    ['', 'Deccan Institute of Tech', 'Dr. R. Nair', 'partnerships@deccantech.example', 'https://deccantech.example', 'College Partner', 120, 'Medium', 'Synthetic'],
+    ['', 'SkillBridge Training', 'Karan Verma', 'KARAN@SKILLBRIDGE.EXAMPLE', 'skillbridge.example', 'Training/Workshop Sponsor', 30, 'High', 'Synthetic'],
+    ['', 'Apex Cloud Labs', 'Priya Iyer', 'priya@gmail.com', 'https://apexcloud.example', 'MSME/SaaS', 18, 'Medium', 'Synthetic'], // Free-mail + valid site
+    ['', 'Ghost Lead Co', 'Test User', 'testuser@gmail.com', '', 'MSME/SaaS', 10, 'Low', 'Synthetic'], // Free-mail + NO site -> Review_Needed
+    ['', 'Bad Email Org', 'Rohit Das', 'rohit@@invalid', 'bademail.example', 'EdTech', 20, 'Medium', 'Synthetic'], // Invalid email -> Review_Needed
+    ['', '  novastack saas ', 'Aarav M.', 'aarav@novastack.example', 'novastack.example', 'MSME/SaaS', 45, 'High', 'Synthetic'], // Intra-batch duplicate -> Review_Needed
+    ['', 'PulseOps Automation', 'Sonia Rao', 'sonia@pulseops.example', 'https://pulseops.example', 'MSME/SaaS', 25, 'High', 'Synthetic'],
+    ['', 'Veda Analytics', 'Vikram Sen', 'vikram@vedaanalytics.example', 'vedaanalytics.example', 'MSME/SaaS', 8, 'Medium', 'Synthetic'],
+    ['', 'CampusForge Hub', 'Meera Joshi', 'meera@campusforge.example', 'campusforge.example', 'EdTech', 35, 'High', 'Synthetic'],
+    ['', 'CodeSpark Academy', 'Dev Patel', 'dev@codespark.example', 'codespark.example', 'Training/Workshop Sponsor', 55, 'High', 'Synthetic'],
+    ['', 'GreenLeaf Logistics', 'Ananya Roy', 'ananya@greenleaf.example', 'greenleaf.example', 'MSME/SaaS', 75, 'Medium', 'Synthetic'],
+    ['', 'Missing Company Ltd', '', 'contact@missingco.example', 'missingco.example', 'Other', 12, 'Low', 'Synthetic'],
+    ['', '  ', 'No Name Co', 'hello@emptycomp.example', 'emptycomp.example', 'Other', 5, 'Low', 'Synthetic'], // Missing company -> Review_Needed
+  ];
+  sheet.getRange(2, 1, samples.length, samples[0].length).setValues(samples);
+}
